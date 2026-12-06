@@ -16,6 +16,8 @@ Most club management software feels like it was designed in 2005 and never updat
 
 ### Members
 - Full member lifecycle management (create, edit, archive)
+- Member search across name, number, address, e-mail and phone
+- Automatic member numbers following the club's existing numbering scheme
 - CSV import with row-level error reporting
 - Birthday and anniversary lists
 - Member statistics dashboard
@@ -27,8 +29,13 @@ Most club management software feels like it was designed in 2005 and never updat
 - Receipt creation and management
 - Annual financial statements with configurable start balances and PDF export
 
-### SEPA Direct Debit
-- Membership fee collection via SEPA XML generation
+### Membership Fees & SEPA Direct Debit
+- Central fee groups (e.g. pupils, juniors, adults, married couples) with age-based suggestion for new members
+- Fee payer links: one member (e.g. a parent or spouse) pays the fees of other members in a single debit
+- Central annual due date, with optional per-member deviating due date
+- Membership fee collection via SEPA XML generation, one transaction per payer
+- Collection history: cancel exports, revoke single collections and collect individual fees later
+- Honorary, inactive and former members are not charged
 - Per-member bank account and mandate management
 - Support for recurring and one-off mandates
 
@@ -130,13 +137,14 @@ npm run format       # Prettier
 vue-project/src/
 ├── layout/          # App shell (header, sidebar, layout wrapper)
 ├── router/          # Route definitions with permission guards
-├── services/        # Centralized API client (typed, JWT-aware)
+├── services/        # Centralized API client (typed, JWT-aware) and error parsing
 ├── stores/          # Pinia stores (auth, session state)
 ├── types/           # TypeScript interfaces
+├── utils/           # Shared helpers (e.g. fee group suggestion)
 └── views/
     ├── admin/       # Club settings, user & board management
     ├── documents/   # Document upload, categorization, PDF preview
-    ├── finance/     # Bookings, receipts, financial statements
+    ├── finance/     # Bookings, receipts, financial statements, fee groups
     └── members/     # Member CRUD, import, statistics, SEPA
 ```
 

@@ -8,6 +8,7 @@ import Button from 'primevue/button';
 import Card from 'primevue/card';
 import FloatLabel from 'primevue/floatlabel';
 import Message from 'primevue/message';
+import { getErrorMessage } from '@/services/api';
 
 const router = useRouter();
 const authStore = useAuthStore();
@@ -20,7 +21,7 @@ const error = ref('');
 
 const handleRegister = async () => {
     if (password.value !== confirmPassword.value) {
-        error.value = 'Passwords do not match';
+        error.value = 'Die Passwörter stimmen nicht überein.';
         return;
     }
 
@@ -30,7 +31,7 @@ const handleRegister = async () => {
         await authStore.register({ email: email.value.trim().toLowerCase(), password: password.value });
         router.push('/');
     } catch (e) {
-        error.value = 'Registration failed. Please try again.';
+        error.value = 'Registrierung fehlgeschlagen: ' + getErrorMessage(e);
     } finally {
         loading.value = false;
     }

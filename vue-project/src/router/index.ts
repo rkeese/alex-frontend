@@ -130,6 +130,12 @@ const router = createRouter({
           meta: { permission: 'finance:read' }
         },
         {
+          path: 'finance/fee-groups',
+          name: 'finance-fee-groups',
+          component: () => import('../views/finance/FeeGroupsView.vue'),
+          meta: { permission: 'finance:read' }
+        },
+        {
           path: 'members/:id/edit',
           name: 'members-edit',
           component: MemberForm,

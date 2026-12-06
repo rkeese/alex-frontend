@@ -22,21 +22,42 @@ import type {
     BookingImportResponse,
     Booking,
     FinanceStatement,
+    FeeGroup,
+    FeeGroupRequest,
+    FeeSettings,
+    SepaExport,
+    FeeCollection,
+    SepaXmlResult,
 } from '../types';
+import { ApiError, parseApiError, toApiError } from './apiError';
 
 const BASE_URL = '/api/v1';
 
-export class ApiError extends Error {
-    status: number;
-    retryAfter: number | null;
+export { ApiError, getErrorMessage, toFormErrors } from './apiError';
 
-    constructor(message: string, status: number, retryAfter: number | null = null) {
-        super(message);
-        this.name = 'ApiError';
-        this.status = status;
-        this.retryAfter = retryAfter;
+const NETWORK_ERROR_MESSAGE = 'Der Server ist nicht erreichbar. Bitte prüfen Sie Ihre Internetverbindung und versuchen Sie es erneut.';
+
+const toNetworkError = (e: unknown): unknown => {
+    if (e instanceof ApiError) return e;
+    if (e instanceof Error && e.name === 'AbortError') {
+        return new ApiError('Der Server antwortet nicht. Bitte versuchen Sie es später erneut.', 0, null, 'timeout');
     }
-}
+    if (e instanceof TypeError) {
+        return new ApiError(NETWORK_ERROR_MESSAGE, 0, null, 'network_error');
+    }
+    return e;
+};
+
+const triggerDownload = (blob: Blob, fileName: string) => {
+    const url = window.URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = fileName;
+    document.body.appendChild(a);
+    a.click();
+    document.body.removeChild(a);
+    window.URL.revokeObjectURL(url);
+};
 
 class ApiClient {
     private getHeaders(includeClubId: boolean = true): HeadersInit {
@@ -72,27 +93,7 @@ class ApiClient {
             clearTimeout(id);
 
             if (!response.ok) {
-                let errorMsg = response.statusText;
-                try {
-                    const text = await response.text();
-                    // Try parsing JSON error response
-                    try {
-                        const json = JSON.parse(text);
-                        if (json.error) errorMsg = json.error;
-                        else if (json.message) errorMsg = json.message;
-                        else errorMsg = text;
-                    } catch {
-                        if (text) errorMsg = text;
-                    }
-                } catch (e) {
-                    // ignore parsing error
-                }
-                const retryAfter = response.headers.get('Retry-After');
-                throw new ApiError(
-                    `${errorMsg} (${response.status})`,
-                    response.status,
-                    retryAfter ? parseInt(retryAfter, 10) : null
-                );
+                throw await toApiError(response);
             }
             if (response.status === 204) {
                 return {} as T;
@@ -108,13 +109,29 @@ class ApiClient {
                 // Re-read text is not possible, but we know it failed.
                 return {} as T;
             }
-        } catch (e: any) {
+        } catch (e: unknown) {
             clearTimeout(id);
-            if (e.name === 'AbortError') {
-                throw new Error('Request timed out. The backend might be unresponsive.');
-            }
-            throw e;
+            throw toNetworkError(e);
         }
+    }
+
+    /** fetch for file up-/downloads: throws an ApiError on HTTP errors and network failures. */
+    private async fetchOk(url: string, options: RequestInit = {}): Promise<Response> {
+        let response: Response;
+        try {
+            response = await fetch(`${BASE_URL}${url}`, options);
+        } catch (e: unknown) {
+            throw toNetworkError(e);
+        }
+        if (!response.ok) {
+            throw await toApiError(response);
+        }
+        return response;
+    }
+
+    private async downloadBlob(url: string): Promise<Blob> {
+        const response = await this.fetchOk(url, { headers: this.getHeaders() });
+        return response.blob();
     }
 
     // Auth
@@ -275,51 +292,27 @@ class ApiClient {
     }
 
     // Members
-    async getMembers(): Promise<Member[]> {
-        return this.request<Member[]>('/members', {
+    async getMembers(query?: string): Promise<Member[]> {
+        const q = query?.trim();
+        const params = q ? `?q=${encodeURIComponent(q)}` : '';
+        return this.request<Member[]>(`/members${params}`, {
             headers: this.getHeaders(),
         });
+    }
+
+    async getNextMemberNumber(): Promise<string> {
+        const res = await this.request<{ member_number?: string }>('/members/next-number', {
+            headers: this.getHeaders(),
+        });
+        return res?.member_number || '';
     }
 
     async exportMembers(): Promise<void> {
-        const response = await fetch(`${BASE_URL}/members/export`, {
-            method: 'GET',
-            headers: this.getHeaders(),
-        });
-
-        if (!response.ok) {
-            throw new Error(`Export failed: ${response.statusText}`);
-        }
-
-        const blob = await response.blob();
-        const url = window.URL.createObjectURL(blob);
-        const a = document.createElement('a');
-        a.href = url;
-        a.download = 'members.csv';
-        document.body.appendChild(a);
-        a.click();
-        window.URL.revokeObjectURL(url);
-        document.body.removeChild(a);
+        triggerDownload(await this.downloadBlob('/members/export'), 'members.csv');
     }
 
     async downloadContactListPdf(): Promise<void> {
-        const response = await fetch(`${BASE_URL}/members/contact-list/pdf`, {
-            headers: this.getHeaders(),
-        });
-
-        if (!response.ok) {
-            throw new Error('Failed to download PDF');
-        }
-
-        const blob = await response.blob();
-        const url = window.URL.createObjectURL(blob);
-        const a = document.createElement('a');
-        a.href = url;
-        a.download = 'kontaktliste.pdf';
-        document.body.appendChild(a);
-        a.click();
-        document.body.removeChild(a);
-        window.URL.revokeObjectURL(url);
+        triggerDownload(await this.downloadBlob('/members/contact-list/pdf'), 'kontaktliste.pdf');
     }
 
     async getMemberStatistics(year: number): Promise<import('../types').MemberStatistics[]> {
@@ -343,23 +336,10 @@ class ApiClient {
         if (year) params.append('year', year.toString());
         if (milestones && milestones.length > 0) params.append('milestones', milestones.join(','));
 
-        const response = await fetch(`${BASE_URL}/members/birthdays/pdf?${params.toString()}`, {
-            headers: this.getHeaders(),
-        });
-
-        if (!response.ok) {
-           throw new Error('Failed to download PDF');
-        }
-        
-        const blob = await response.blob();
-        const url = window.URL.createObjectURL(blob);
-        const a = document.createElement('a');
-        a.href = url;
-        a.download = `Geburtstagsliste_${year || new Date().getFullYear()}.pdf`;
-        document.body.appendChild(a);
-        a.click();
-        document.body.removeChild(a);
-        window.URL.revokeObjectURL(url);
+        triggerDownload(
+            await this.downloadBlob(`/members/birthdays/pdf?${params.toString()}`),
+            `Geburtstagsliste_${year || new Date().getFullYear()}.pdf`,
+        );
     }
 
     async getAnniversaryList(year?: number, years?: number[]): Promise<import('../types').AnniversaryEntry[]> {
@@ -377,23 +357,10 @@ class ApiClient {
         if (year) params.append('year', year.toString());
         if (years && years.length > 0) params.append('years', years.join(','));
 
-        const response = await fetch(`${BASE_URL}/members/anniversaries/pdf?${params.toString()}`, {
-            headers: this.getHeaders(),
-        });
-
-        if (!response.ok) {
-           throw new Error('Failed to download PDF');
-        }
-        
-        const blob = await response.blob();
-        const url = window.URL.createObjectURL(blob);
-        const a = document.createElement('a');
-        a.href = url;
-        a.download = `Jubilaeumsliste_${year || new Date().getFullYear()}.pdf`;
-        document.body.appendChild(a);
-        a.click();
-        document.body.removeChild(a);
-        window.URL.revokeObjectURL(url);
+        triggerDownload(
+            await this.downloadBlob(`/members/anniversaries/pdf?${params.toString()}`),
+            `Jubilaeumsliste_${year || new Date().getFullYear()}.pdf`,
+        );
     }
 
     async getMember(id: string): Promise<Member> {
@@ -445,40 +412,14 @@ class ApiClient {
 
         const clubId = sessionStorage.getItem('clubId');
         const url = clubId 
-            ? `${BASE_URL}/members/import?club_id=${clubId}`
-            : `${BASE_URL}/members/import`;
+            ? `/members/import?club_id=${encodeURIComponent(clubId)}`
+            : `/members/import`;
 
-        const response = await fetch(url, {
+        const response = await this.fetchOk(url, {
             method: 'POST',
             headers: headers,
             body: formData,
         });
-
-        if (!response.ok) {
-            let errorMsg = response.statusText;
-            try {
-                const text = await response.text();
-                // Log the full error for debugging purposes
-                console.error('Import Request Failed:', {
-                    status: response.status,
-                    statusText: response.statusText,
-                    body: text
-                });
-
-                // Try parsing JSON error response
-                try {
-                    const json = JSON.parse(text);
-                    if (json.error) errorMsg = json.error;
-                    else if (json.message) errorMsg = json.message;
-                    else errorMsg = text;
-                } catch {
-                    if (text) errorMsg = text;
-                }
-            } catch (e) {
-                console.error('Failed to read error response body:', e);
-            }
-            throw new Error(`API Error: ${errorMsg}`);
-        }
 
         return await response.json();
     }
@@ -624,12 +565,7 @@ class ApiClient {
     }
 
     async getFinanceStatementPdf(id: string): Promise<Blob> {
-        const response = await fetch(`${BASE_URL}/finance/statements/${id}/pdf`, {
-            headers: this.getHeaders(),
-        });
-        
-        if (!response.ok) throw new Error('PDF Download failed');
-        return response.blob();
+        return this.downloadBlob(`/finance/statements/${id}/pdf`);
     }
 
     async updateBankAccount(id: string, account: BankAccount): Promise<BankAccount> {
@@ -647,28 +583,111 @@ class ApiClient {
         });
     }
 
-    async getSepaMembers(executionDate: string): Promise<SepaMember[]> {
-        return this.request<SepaMember[]>(`/finance/sepa-members?execution_date=${executionDate}`, {
+    async getSepaMembers(executionDate: string, feeYear?: number | null, memberIds?: string[]): Promise<SepaMember[]> {
+        const params = new URLSearchParams();
+        params.append('execution_date', executionDate);
+        if (feeYear) params.append('fee_year', String(feeYear));
+        if (memberIds && memberIds.length > 0) params.append('member_ids', memberIds.join(','));
+        return this.request<SepaMember[]>(`/finance/sepa-members?${params.toString()}`, {
             headers: this.getHeaders(),
         });
     }
 
-    async generateSepaXml(data: SepaXmlRequest): Promise<Blob> {
-        const response = await fetch(`${BASE_URL}/finance/sepa-xml`, {
+    async generateSepaXml(data: SepaXmlRequest): Promise<SepaXmlResult> {
+        const response = await this.fetchOk('/finance/sepa-xml', {
             method: 'POST',
             headers: this.getHeaders(),
             body: JSON.stringify(data),
         });
-        if (!response.ok) throw new Error('Failed to generate SEPA XML');
-        return response.blob();
+        return {
+            blob: await response.blob(),
+            exportId: response.headers.get('X-Sepa-Export-Id'),
+        };
+    }
+
+    async getSepaExports(): Promise<SepaExport[]> {
+        return this.request<SepaExport[]>('/finance/sepa-exports', {
+            headers: this.getHeaders(),
+        });
+    }
+
+    async deleteSepaExport(id: string): Promise<void> {
+        return this.request<void>(`/finance/sepa-exports/${id}`, {
+            method: 'DELETE',
+            headers: this.getHeaders(),
+        });
+    }
+
+    async getFeeCollections(feeYear?: number): Promise<FeeCollection[]> {
+        const params = feeYear ? `?fee_year=${feeYear}` : '';
+        return this.request<FeeCollection[]>(`/finance/fee-collections${params}`, {
+            headers: this.getHeaders(),
+        });
+    }
+
+    async deleteFeeCollection(id: string): Promise<void> {
+        return this.request<void>(`/finance/fee-collections/${id}`, {
+            method: 'DELETE',
+            headers: this.getHeaders(),
+        });
+    }
+
+    // Zentrale Fälligkeit der Mitgliedsbeiträge
+    async getFeeSettings(): Promise<FeeSettings> {
+        const res = await this.request<Partial<FeeSettings>>('/finance/fee-settings', {
+            headers: this.getHeaders(),
+        });
+        return { due_month: res?.due_month ?? null, due_day: res?.due_day ?? null };
+    }
+
+    async updateFeeSettings(settings: { due_month: number; due_day: number }): Promise<FeeSettings> {
+        return this.request<FeeSettings>('/finance/fee-settings', {
+            method: 'PUT',
+            headers: this.getHeaders(),
+            body: JSON.stringify(settings),
+        });
+    }
+
+    async deleteFeeSettings(): Promise<void> {
+        return this.request<void>('/finance/fee-settings', {
+            method: 'DELETE',
+            headers: this.getHeaders(),
+        });
+    }
+
+    // Beitragsgruppen
+    async getFeeGroups(): Promise<FeeGroup[]> {
+        const groups = await this.request<FeeGroup[]>('/fee-groups', {
+            headers: this.getHeaders(),
+        });
+        return Array.isArray(groups) ? groups : [];
+    }
+
+    async createFeeGroup(group: FeeGroupRequest): Promise<FeeGroup> {
+        return this.request<FeeGroup>('/fee-groups', {
+            method: 'POST',
+            headers: this.getHeaders(),
+            body: JSON.stringify(group),
+        });
+    }
+
+    async updateFeeGroup(id: string, group: FeeGroupRequest): Promise<FeeGroup> {
+        return this.request<FeeGroup>(`/fee-groups/${id}`, {
+            method: 'PUT',
+            headers: this.getHeaders(),
+            body: JSON.stringify(group),
+        });
+    }
+
+    async deleteFeeGroup(id: string): Promise<void> {
+        return this.request<void>(`/fee-groups/${id}`, {
+            method: 'DELETE',
+            headers: this.getHeaders(),
+        });
     }
 
     async generateDonationReceiptPdf(id: string): Promise<Blob> {
-        const response = await fetch(`${BASE_URL}/finance/receipts/${id}/pdf`, {
-            headers: this.getHeaders(),
-        });
-        if (!response.ok) throw new Error('Failed to generate PDF');
-        return response.blob();
+        return this.downloadBlob(`/finance/receipts/${id}/pdf`);
     }
 
     async importBookings(file: File): Promise<BookingImportResponse> {
@@ -679,37 +698,30 @@ class ApiClient {
         // @ts-ignore - Content-Type must be undefined for FormData to set boundary
         delete headers['Content-Type'];
 
-        const response = await fetch(`${BASE_URL}/finance/import/bookings`, {
-            method: 'POST',
-            headers: headers,
-            body: formData,
-        });
+        let response: Response;
+        try {
+            response = await fetch(`${BASE_URL}/finance/import/bookings`, {
+                method: 'POST',
+                headers: headers,
+                body: formData,
+            });
+        } catch (e: unknown) {
+            throw toNetworkError(e);
+        }
         
         if (!response.ok) {
             const text = await response.text();
-            
-            // Try parsing JSON error response which might contain details
+            // Partial import errors are returned as { errors: [{row, error}] } and handled by the view
+            let structured: { errors?: unknown } | undefined;
             try {
-                const json = JSON.parse(text);
-                // Return the json if it has the expected error structure, even on non-200 if appropriate?
-                // Actually typical REST APIs return 200 for partial success or 400 for bad request. 
-                // If the user says "The backend server ... exited immediately", maybe it was crashing.
-                // But assuming now it returns a response.
-                
-                // If it's a 200OK with partial errors, we are in the success block below.
-                // If it's a 4xx/5xx with structured errors:
-                if (json.errors && Array.isArray(json.errors)) {
-                     // Throwing an object that mimics the successful response structure but indicates failure
-                     // or just throw it to be caught by the view.
-                     throw json; 
-                }
-                
-                throw new Error(json.message || text);
-            } catch(e: any) {
-                 if (e.errors) throw e; // Propagate the structured error
-                 // proceed
+                structured = JSON.parse(text);
+            } catch {
+                structured = undefined;
             }
-             throw new Error(text || 'Import failed');
+            if (structured && Array.isArray(structured.errors)) {
+                throw structured;
+            }
+            throw parseApiError(text, response.status);
         }
         return response.json();
     }
@@ -824,12 +836,7 @@ class ApiClient {
             params.append('month', month.toString());
         }
 
-        const response = await fetch(`${BASE_URL}/calendar/events/pdf?${params.toString()}`, {
-            headers: this.getHeaders(),
-        });
-        
-        if (!response.ok) throw new Error('Download failed');
-        return response.blob();
+        return this.downloadBlob(`/calendar/events/pdf?${params.toString()}`);
     }
 
     // Document Categories
@@ -880,22 +887,11 @@ class ApiClient {
         // @ts-ignore - Content-Type must be undefined for FormData to set boundary
         delete headers['Content-Type'];
 
-        const response = await fetch(`${BASE_URL}/documents`, {
+        const response = await this.fetchOk('/documents', {
             method: 'POST',
             headers: headers,
             body: formData,
         });
-        
-        if (!response.ok) {
-            let errorMsg = 'Upload failed';
-            try {
-                const text = await response.text();
-                const json = JSON.parse(text);
-                if (json.error) errorMsg = json.error;
-                else if (json.message) errorMsg = json.message;
-            } catch { /* keep default */ }
-            throw new Error(errorMsg);
-        }
         return response.json();
     }
 
@@ -908,27 +904,11 @@ class ApiClient {
     }
 
     async downloadDocument(id: string, fileName?: string): Promise<void> {
-        const response = await fetch(`${BASE_URL}/documents/${id}/download`, {
-            headers: this.getHeaders(),
-        });
-        if (!response.ok) throw new Error('Download failed');
-        const blob = await response.blob();
-        const url = window.URL.createObjectURL(blob);
-        const a = document.createElement('a');
-        a.href = url;
-        a.download = fileName || 'download';
-        document.body.appendChild(a);
-        a.click();
-        window.URL.revokeObjectURL(url);
-        document.body.removeChild(a);
+        triggerDownload(await this.downloadBlob(`/documents/${id}/download`), fileName || 'download');
     }
 
     async getDocumentBlobUrl(id: string): Promise<string> {
-        const response = await fetch(`${BASE_URL}/documents/${id}/download`, {
-            headers: this.getHeaders(),
-        });
-        if (!response.ok) throw new Error('Vorschau konnte nicht geladen werden');
-        const blob = await response.blob();
+        const blob = await this.downloadBlob(`/documents/${id}/download`);
         const pdfBlob = new Blob([blob], { type: 'application/pdf' });
         return window.URL.createObjectURL(pdfBlob);
     }

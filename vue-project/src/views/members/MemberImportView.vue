@@ -1,13 +1,12 @@
 <script setup lang="ts">
 import { ref } from 'vue';
 import { useRouter } from 'vue-router';
-import { api } from '@/services/api';
+import { api, getErrorMessage } from '@/services/api';
 import type { ImportResponse } from '@/types';
 import FileUpload from 'primevue/fileupload';
 import Button from 'primevue/button';
 import Card from 'primevue/card';
 import Message from 'primevue/message';
-import Toast from 'primevue/toast';
 import { useToast } from 'primevue/usetoast';
 
 const router = useRouter();
@@ -32,15 +31,15 @@ const onUpload = async (event: any) => {
         if (response.errors && response.errors.length > 0) {
             toast.add({ 
                 severity: 'warn', 
-                summary: 'Import Complete', 
-                detail: `Imported ${response.success_count} members with ${response.errors.length} errors.`, 
+                summary: 'Import abgeschlossen', 
+                detail: `${response.success_count} Mitglieder importiert, ${response.errors.length} Zeilen mit Fehlern.`, 
                 life: 5000 
             });
         } else {
             toast.add({ 
                 severity: 'success', 
-                summary: 'Success', 
-                detail: `Successfully imported ${response.success_count} members.`, 
+                summary: 'Erfolg', 
+                detail: `${response.success_count} Mitglieder erfolgreich importiert.`, 
                 life: 3000 
             });
             setTimeout(() => {
@@ -49,8 +48,8 @@ const onUpload = async (event: any) => {
         }
     } catch (e: any) {
         console.error('Import error:', e);
-        error.value = 'Import failed: ' + (e.message || 'Unknown error');
-        toast.add({ severity: 'error', summary: 'Error', detail: error.value, life: 5000 });
+        error.value = 'Import fehlgeschlagen: ' + getErrorMessage(e);
+        toast.add({ severity: 'error', summary: 'Fehler', detail: error.value, life: 5000 });
     } finally {
         loading.value = false;
     }
@@ -72,7 +71,7 @@ const onUpload = async (event: any) => {
                     <div v-if="importResult" class="flex flex-col gap-4">
                         <Message severity="success" :closable="false">Successfully imported {{ importResult.success_count }} members.</Message>
                         <div v-if="importResult.errors && importResult.errors.length > 0" class="bg-red-50 dark:bg-red-900/20 p-4 rounded-lg border border-red-200 dark:border-red-800">
-                            <h3 class="font-bold text-red-800 dark:text-red-200 mb-2">Import Errors ({{ importResult.errors.length }})</h3>
+                            <h3 class="font-bold text-red-800 dark:text-red-200 mb-2">Fehler beim Import ({{ importResult.errors.length }})</h3>
                             <ul class="list-disc list-inside text-sm text-red-700 dark:text-red-300 space-y-1 max-h-60 overflow-y-auto">
                                 <li v-for="(err, index) in importResult.errors" :key="index">{{ err }}</li>
                             </ul>
@@ -110,6 +109,5 @@ const onUpload = async (event: any) => {
                 </div>
             </template>
         </Card>
-        <Toast />
     </div>
 </template>

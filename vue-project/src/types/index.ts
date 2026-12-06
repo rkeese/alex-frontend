@@ -73,8 +73,16 @@ export interface Member {
     fee_assignment?: string; // e.g. '1_ideel'
     creditor_account_id?: string; // Club Bank Account UUID (Fee Override)
     assigned_club_bank_id?: string; // Default Club Bank Account (Member Level)
-    fee_maturity?: string; // YYYY-MM-DD
+    fee_maturity?: string; // YYYY-MM-DD, abweichende Fälligkeit (leer = zentrale Fälligkeit)
     fee_starts_at?: string; // YYYY-MM-DD
+
+    // Beitragsgruppe (Backlog #4) und Beitragszahler (Backlog #3)
+    fee_group_id?: string | null; // "" / null = keine Gruppe
+    fee_group_name?: string;
+    fee_group_amount?: number | null;
+    fee_payer_member_id?: string | null; // "" / null = zahlt selbst
+    fee_payer_name?: string;
+    fee_dependants?: FeeDependant[];
 
     // Payment / SEPA
     payment_method: string;
@@ -181,21 +189,92 @@ export interface Receipt {
     updated_at?: string;
 }
 
-export interface SepaMember {
+export interface SepaIncludedMember {
     member_id: string;
     first_name: string;
     last_name: string;
     amount: number;
+}
+
+/** Eine Lastschrift-Buchung (pro Beitragszahler). */
+export interface SepaMember {
+    member_id: string; // Zahler
+    first_name: string;
+    last_name: string;
+    amount: number; // Gesamtbetrag der Buchung
     fee_label: string;
+    remittance_info: string;
+    fee_year: number;
+    included_members: SepaIncludedMember[];
     member_iban: string;
-    member_bic: string;
+    member_bic?: string;
     mandate_reference: string;
     mandate_issued_at: string;
-    sequence_type: string;
+    sequence_type: string; // 'first' | 'followup' | 'last'
     target_account_holder: string;
     target_iban: string;
     target_bank_name?: string;
 }
+
+export interface SepaExport {
+    id: string;
+    execution_date: string; // YYYY-MM-DD
+    fee_year: number;
+    transaction_count: number;
+    total_amount: number;
+    created_at: string;
+}
+
+export interface FeeCollection {
+    id: string;
+    sepa_export_id: string;
+    member_id: string;
+    member_number: string;
+    first_name: string;
+    last_name: string;
+    payer_member_id: string;
+    payer_name: string;
+    fee_year: number;
+    amount: number;
+    sequence_type: string;
+    collection_date: string;
+}
+
+export interface FeeDependant {
+    id: string;
+    member_number: string;
+    first_name: string;
+    last_name: string;
+}
+
+export interface FeeGroup {
+    id: string;
+    name: string;
+    description: string | null;
+    amount: number; // Jahresbetrag in €
+    assignment: string;
+    min_age: number | null;
+    max_age: number | null;
+    is_active: boolean;
+    sort_order: number;
+}
+
+export type FeeGroupRequest = Omit<FeeGroup, 'id'>;
+
+export interface FeeSettings {
+    due_month: number | null;
+    due_day: number | null;
+}
+
+export interface ApiFieldError {
+    field?: string;
+    message: string;
+}
+
+export type ApiErrorCode =
+    | 'bad_request' | 'validation_error' | 'unauthorized' | 'forbidden' | 'not_found'
+    | 'conflict' | 'duplicate' | 'invalid_value' | 'required' | 'reference_error'
+    | 'in_use' | 'rate_limited' | 'internal_error' | 'network_error' | 'timeout';
 
 export interface BankAccount {
     id?: string;
@@ -209,6 +288,13 @@ export interface BankAccount {
 
 export interface SepaXmlRequest {
     execution_date: string; // YYYY-MM-DD
+    fee_year?: number;
+    member_ids?: string[]; // nur diese Zahler (Nachzug)
+}
+
+export interface SepaXmlResult {
+    blob: Blob;
+    exportId: string | null;
 }
 
 export interface CalendarEvent {

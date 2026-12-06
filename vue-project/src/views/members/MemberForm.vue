@@ -1,8 +1,9 @@
 <script setup lang="ts">
 import { ref, onMounted, computed, watch } from 'vue';
 import { useRoute, useRouter } from 'vue-router';
-import { api } from '@/services/api';
-import type { Member, BankAccount } from '@/types';
+import { api, toFormErrors, getErrorMessage } from '@/services/api';
+import type { Member, BankAccount, FeeGroup } from '@/types';
+import { suggestFeeGroup, formatEuro, feeAssignmentOptions } from '@/utils/feeGroups';
 import InputText from 'primevue/inputtext';
 import InputNumber from 'primevue/inputnumber';
 import Select from 'primevue/select';
@@ -12,13 +13,29 @@ import Button from 'primevue/button';
 import Fluid from 'primevue/fluid';
 import Panel from 'primevue/panel';
 import Message from 'primevue/message';
+import AutoComplete from 'primevue/autocomplete';
+import { useToast } from 'primevue/usetoast';
+
+interface PayerOption {
+    id: string;
+    label: string;
+}
 
 const route = useRoute();
 const router = useRouter();
+const toast = useToast();
 const isEdit = computed(() => route.params.id !== undefined && route.params.id !== '');
 const loading = ref(false);
 const validationError = ref('');
+const fieldErrors = ref<Record<string, string>>({});
+const generalErrors = ref<string[]>([]);
 const bankAccounts = ref<BankAccount[]>([]);
+const feeGroups = ref<FeeGroup[]>([]);
+const nextMemberNumber = ref('');
+// Set once the user picks a fee group manually; stops the age-based suggestion.
+const feeGroupTouched = ref(false);
+const payerSelection = ref<PayerOption | string | null>(null);
+const payerSuggestions = ref<PayerOption[]>([]);
 
 const bankAccountOptions = computed(() => {
     const accounts = Array.isArray(bankAccounts.value) ? bankAccounts.value : [];
@@ -65,6 +82,10 @@ const member = ref<Member>({
     assigned_club_bank_id: '',
     fee_maturity: '',
     fee_starts_at: new Date().toISOString().split('T')[0] as string,
+    fee_group_id: '',
+    fee_payer_member_id: '',
+    fee_payer_name: '',
+    fee_dependants: [],
     
     // Legacy Contribution (kept for compatibility if needed, but UI will focus on Fees)
     contribution_name: '',
@@ -89,18 +110,14 @@ const member = ref<Member>({
     notes: ''
 });
 
-const bookingAccountOptions = [
-    { label: 'Ideeller Bereich', value: '1_ideel' },
-    { label: 'Vermögensverwaltung', value: '2_vermoegen' },
-    { label: 'Zweckbetrieb', value: '3_zweckbetrieb' },
-    { label: 'Wirtschaftl. Geschäftsbetrieb', value: '4_wirtschaft' }
-];
+const bookingAccountOptions = feeAssignmentOptions;
 
+// Values allowed by the backend (sepa, invoice, transfer, cash)
 const paymentMethodOptions = [
     { label: 'SEPA Lastschrift', value: 'sepa' },
     { label: 'Überweisung', value: 'transfer' },
-    { label: 'Bar', value: 'cash' },
-    { label: 'Sonstiges', value: 'other' }
+    { label: 'Rechnung', value: 'invoice' },
+    { label: 'Bar', value: 'cash' }
 ];
 
 const mandateTypeOptions = [
@@ -139,6 +156,105 @@ const maritalStatusOptions = [
     { label: 'Geschieden', value: 'divorced' },
     { label: 'Verwitwet', value: 'widowed' }
 ];
+
+const isPaidByOther = computed(() => !!member.value.fee_payer_member_id);
+
+// Backlog #6: honorary and former members are not charged
+const noFeeCollectionReason = computed(() => {
+    const today = new Date().toISOString().split('T')[0] as string;
+    let reason = '';
+    if (member.value.honorary || member.value.status === 'honorary') {
+        reason = 'Von Ehrenmitgliedern werden keine Beiträge eingezogen.';
+    } else if (member.value.status === 'inactive') {
+        reason = 'Von inaktiven Mitgliedern werden keine Beiträge eingezogen.';
+    } else if (member.value.left_at && member.value.left_at < today) {
+        reason = 'Das Mitglied ist ausgetreten. Es werden keine Beiträge mehr eingezogen.';
+    }
+    if (reason && hasDependants.value) {
+        reason += ' Die Beiträge der Mitglieder, für die es zahlt, werden weiterhin über sein Konto eingezogen.';
+    }
+    return reason;
+});
+const dependants = computed(() => member.value.fee_dependants ?? []);
+const hasDependants = computed(() => dependants.value.length > 0);
+const selectedFeeGroup = computed(() => feeGroups.value.find(g => g.id === member.value.fee_group_id));
+const hasFeeGroup = computed(() => !!member.value.fee_group_id);
+const feeGroupAmount = computed(() => selectedFeeGroup.value?.amount ?? member.value.fee_group_amount ?? 0);
+
+const feeGroupOptions = computed(() => {
+    const options = feeGroups.value
+        // Inactive groups are only shown if the member is still assigned to them
+        .filter(g => g.is_active || g.id === member.value.fee_group_id)
+        .map(g => ({
+            label: `${g.name} – ${formatEuro(g.amount)}${g.is_active ? '' : ' (inaktiv)'}`,
+            value: g.id,
+        }));
+    if (member.value.fee_group_id && !options.some(o => o.value === member.value.fee_group_id)) {
+        options.push({
+            label: `${member.value.fee_group_name || 'Unbekannte Gruppe'} – ${formatEuro(member.value.fee_group_amount)}`,
+            value: member.value.fee_group_id,
+        });
+    }
+    return [{ label: 'Keine Gruppe (individueller Betrag)', value: '' }, ...options];
+});
+
+const applyFeeGroupSuggestion = () => {
+    if (isEdit.value || feeGroupTouched.value) return;
+    const suggestion = suggestFeeGroup(feeGroups.value, member.value.birth_date);
+    member.value.fee_group_id = suggestion?.id ?? '';
+};
+
+const onFeeGroupChange = () => {
+    feeGroupTouched.value = true;
+};
+
+watch(() => member.value.birth_date, applyFeeGroupSuggestion);
+
+const memberLabel = (m: { first_name?: string; last_name?: string; member_number?: string }) => {
+    const name = `${m.first_name ?? ''} ${m.last_name ?? ''}`.trim();
+    return m.member_number ? `${name} (${m.member_number})` : name;
+};
+
+const searchPayers = async (event: { query: string }) => {
+    try {
+        const result = await api.getMembers(event.query);
+        const ownId = isEdit.value ? String(route.params.id) : '';
+        payerSuggestions.value = (Array.isArray(result) ? result : [])
+            // No chains: members who pay via someone else cannot be chosen as payer
+            .filter(m => m.id && m.id !== ownId && !m.fee_payer_member_id)
+            .slice(0, 50)
+            .map(m => ({ id: m.id as string, label: memberLabel(m) }));
+    } catch (e) {
+        console.error('Failed to search payers', e);
+        payerSuggestions.value = [];
+    }
+};
+
+watch(payerSelection, (value) => {
+    if (value && typeof value === 'object') {
+        member.value.fee_payer_member_id = value.id;
+        member.value.fee_payer_name = value.label;
+    } else if (!value) {
+        member.value.fee_payer_member_id = '';
+        member.value.fee_payer_name = '';
+    }
+});
+
+const clearPayer = () => {
+    payerSelection.value = null;
+};
+
+const fieldError = (field: string) => fieldErrors.value[field];
+
+// Backend fields that have an input in this form; errors for other fields are shown as general messages.
+const formFields = new Set([
+    'member_number', 'status', 'salutation', 'title', 'first_name', 'last_name', 'birth_date', 'gender',
+    'marital_status', 'street_house_number', 'postal_code', 'city', 'nation', 'email', 'phone1', 'phone2',
+    'letter_salutation', 'joined_at', 'member_until', 'fee_label', 'assigned_club_bank_id', 'fee_assignment',
+    'fee_amount', 'fee_maturity', 'fee_starts_at', 'fee_group_id', 'fee_payer_member_id', 'payment_method',
+    'account_holder', 'iban', 'mandate_reference', 'mandate_type', 'mandate_kind', 'mandate_granted_at',
+    'note',
+]);
 
 
 const loadMember = async () => {
@@ -216,6 +332,12 @@ const loadMember = async () => {
                 creditor_account_id: getVal(['creditor_account_id', 'CreditorAccountId', 'bank_account_id', 'BankAccountId']), // Map legacy bank_account_id to creditor_account_id
                 fee_maturity: formatDate(getVal(['fee_maturity', 'FeeMaturity', 'contribution_due_date', 'ContributionDueDate'])),
                 fee_starts_at: formatDate(getVal(['fee_starts_at', 'FeeStartsAt'])),
+                fee_group_id: getVal(['fee_group_id']) || '',
+                fee_group_name: getVal(['fee_group_name']) || '',
+                fee_group_amount: getVal(['fee_group_amount']) ?? null,
+                fee_payer_member_id: getVal(['fee_payer_member_id']) || '',
+                fee_payer_name: getVal(['fee_payer_name']) || '',
+                fee_dependants: Array.isArray(data.fee_dependants) ? data.fee_dependants : [],
 
                 // Contribution (Legacy fallback)
                 contribution_name: getVal(['contribution_name', 'ContributionName', 'fee_label', 'FeeLabel']),
@@ -261,17 +383,42 @@ const loadMember = async () => {
 
             console.log('Mapped member data:', cleanMapped); 
             member.value = { ...member.value, ...cleanMapped };
+            payerSelection.value = member.value.fee_payer_member_id
+                ? { id: member.value.fee_payer_member_id, label: member.value.fee_payer_name || 'Unbekanntes Mitglied' }
+                : null;
             // --- END RESTORED MAPPING ---
         } catch (error: any) {
             console.error('Failed to load member', error);
-            validationError.value = 'Fehler beim Laden des Mitglieds: ' + (error.message || 'Unbekannter Fehler');
+            validationError.value = 'Fehler beim Laden des Mitglieds: ' + getErrorMessage(error);
         } finally {
             loading.value = false;
         }
     }
 };
 
+const loadFeeGroups = async () => {
+    try {
+        feeGroups.value = await api.getFeeGroups();
+        applyFeeGroupSuggestion();
+    } catch (e) {
+        console.error('Failed to load fee groups', e);
+        feeGroups.value = [];
+    }
+};
+
+const loadNextMemberNumber = async () => {
+    if (isEdit.value) return;
+    try {
+        nextMemberNumber.value = await api.getNextMemberNumber();
+    } catch (e) {
+        console.error('Failed to load next member number', e);
+        nextMemberNumber.value = '';
+    }
+};
+
 onMounted(async () => {
+    loadFeeGroups();
+    loadNextMemberNumber();
     try {
         const accounts = await api.getBankAccounts();
         bankAccounts.value = Array.isArray(accounts) ? accounts : [];
@@ -286,6 +433,9 @@ watch(
     () => route.params.id,
     (newId) => {
         if (newId) {
+            fieldErrors.value = {};
+            generalErrors.value = [];
+            validationError.value = '';
             loadMember();
         }
     }
@@ -355,15 +505,33 @@ watch(() => member.value.mandate_granted_at, (newVal) => {
 const saveMember = async () => {
     loading.value = true;
     validationError.value = '';
+    fieldErrors.value = {};
+    generalErrors.value = [];
 
-    // Frontend Validation
-    const requiredFields: (keyof Member)[] = ['member_number', 'status', 'first_name', 'last_name', 'email', 'joined_at', 'birth_date', 'street_house_number', 'postal_code', 'city'];
-    const missing = requiredFields.filter(field => !member.value[field]);
+    // Frontend validation, same required fields as the backend
+    const requiredFields: { field: keyof Member; label: string }[] = isEdit.value
+        ? [
+            { field: 'member_number', label: 'Mitgliedsnummer' },
+            { field: 'status', label: 'Status' },
+            { field: 'first_name', label: 'Vorname' },
+            { field: 'last_name', label: 'Nachname' },
+        ]
+        : [
+            { field: 'status', label: 'Status' },
+            { field: 'first_name', label: 'Vorname' },
+            { field: 'last_name', label: 'Nachname' },
+            { field: 'birth_date', label: 'Geburtsdatum' },
+            { field: 'joined_at', label: 'Eintrittsdatum' },
+            { field: 'street_house_number', label: 'Straße & Hausnummer' },
+            { field: 'postal_code', label: 'PLZ' },
+            { field: 'city', label: 'Ort' },
+        ];
+    const missing = requiredFields.filter(f => !String(member.value[f.field] ?? '').trim());
 
     if (missing.length > 0) {
+        fieldErrors.value = Object.fromEntries(missing.map(f => [f.field, `${f.label} ist ein Pflichtfeld.`]));
         validationError.value = 'Bitte füllen Sie alle Pflichtfelder aus (*).';
         loading.value = false;
-        // Scroll to top to see error
         window.scrollTo({ top: 0, behavior: 'smooth' });
         return;
     }
@@ -382,16 +550,51 @@ const saveMember = async () => {
     // Force fixed fee period
     member.value.fee_period = 'yearly';
 
+    // The backend expects member_until/note; fee group and payer are always sent because PUT overwrites all fields.
+    const payload: Member & Record<string, unknown> = {
+        ...member.value,
+        member_number: (member.value.member_number || '').trim(),
+        member_until: member.value.left_at || '',
+        note: member.value.notes || '',
+        fee_group_id: member.value.fee_group_id || '',
+        fee_payer_member_id: member.value.fee_payer_member_id || '',
+    };
+    // Members paid by someone else use the payment method and mandate of the payer
+    if (payload.fee_payer_member_id) {
+        payload.payment_method = '';
+    }
+    delete payload.fee_dependants;
+    delete payload.fee_group_name;
+    delete payload.fee_group_amount;
+    delete payload.fee_payer_name;
+
     try {
         if (isEdit.value) {
-            await api.updateMember(route.params.id as string, member.value);
+            await api.updateMember(route.params.id as string, payload);
+            toast.add({ severity: 'success', summary: 'Gespeichert', detail: 'Die Änderungen wurden gespeichert.', life: 3000 });
         } else {
-            await api.createMember(member.value);
+            const created = await api.createMember(payload);
+            const number = created?.member_number;
+            toast.add({
+                severity: 'success',
+                summary: 'Mitglied angelegt',
+                detail: number ? `Mitglied ${number} wurde angelegt.` : 'Das Mitglied wurde angelegt.',
+                life: 5000,
+            });
         }
         router.push('/members');
-    } catch (error: any) {
+    } catch (error: unknown) {
         console.error('Failed to save member', error);
-        validationError.value = 'Fehler beim Speichern: ' + (error.message || 'Unbekannter Fehler');
+        const formErrors = toFormErrors(error);
+        const fields: Record<string, string> = {};
+        const general = [...formErrors.general];
+        for (const [field, message] of Object.entries(formErrors.fields)) {
+            if (formFields.has(field)) fields[field] = message;
+            else general.push(message);
+        }
+        fieldErrors.value = fields;
+        generalErrors.value = general;
+        validationError.value = 'Fehler beim Speichern: ' + getErrorMessage(error);
         window.scrollTo({ top: 0, behavior: 'smooth' });
     } finally {
         loading.value = false;
@@ -409,19 +612,28 @@ const saveMember = async () => {
             </div>
         </div>
 
-        <Message v-if="validationError" severity="error" class="mb-4" :closable="false">{{ validationError }}</Message>
+        <Message v-if="validationError" severity="error" class="mb-4" :closable="false">
+            <div>{{ validationError }}</div>
+            <ul v-if="generalErrors.length > 0" class="list-disc list-inside mt-2 font-normal">
+                <li v-for="(msg, index) in generalErrors" :key="index">{{ msg }}</li>
+            </ul>
+        </Message>
 
         <Fluid>
             <!-- Personal Information -->
             <Panel header="Persönliche Daten" toggleable class="mb-4">
                 <div class="grid grid-cols-1 md:grid-cols-4 gap-4">
                     <div class="field">
-                        <label for="member_number" class="font-bold block mb-2">Mitglieds-Nr. *</label>
-                        <InputText id="member_number" v-model="member.member_number" />
+                        <label for="member_number" class="font-bold block mb-2">Mitglieds-Nr.{{ isEdit ? ' *' : '' }}</label>
+                        <InputText id="member_number" v-model="member.member_number" :invalid="!!fieldError('member_number')"
+                            :placeholder="isEdit ? '' : (nextMemberNumber ? `automatisch (${nextMemberNumber})` : 'wird automatisch vergeben')" />
+                        <small v-if="fieldError('member_number')" class="text-red-600 block mt-1">{{ fieldError('member_number') }}</small>
+                        <small v-else-if="!isEdit" class="text-gray-500 block mt-1">Leer lassen = nächste freie Nummer</small>
                     </div>
                     <div class="field">
                         <label for="status" class="font-bold block mb-2">Status *</label>
-                        <Select id="status" v-model="member.status" :options="statusOptions" optionLabel="label" optionValue="value" />
+                        <Select id="status" v-model="member.status" :options="statusOptions" optionLabel="label" optionValue="value" :invalid="!!fieldError('status')" />
+                        <small v-if="fieldError('status')" class="text-red-600 block mt-1">{{ fieldError('status') }}</small>
                     </div>
                     <div class="field flex items-center gap-2 mt-8 md:col-start-4">
                         <Checkbox id="honorary" v-model="member.honorary" binary />
@@ -430,7 +642,9 @@ const saveMember = async () => {
 
                     <div class="field">
                         <label for="salutation" class="font-bold block mb-2">Anrede</label>
-                        <Select id="salutation" v-model="member.salutation" :options="salutationOptions" optionLabel="label" optionValue="value" editable />
+                        <Select id="salutation" v-model="member.salutation" :options="salutationOptions" optionLabel="label" optionValue="value"
+                            placeholder="Bitte wählen" showClear :invalid="!!fieldError('salutation')" />
+                        <small v-if="fieldError('salutation')" class="text-red-600 block mt-1">{{ fieldError('salutation') }}</small>
                     </div>
                     <div class="field">
                         <label for="title" class="font-bold block mb-2">Titel</label>
@@ -438,24 +652,30 @@ const saveMember = async () => {
                     </div>
                     <div class="field">
                         <label for="first_name" class="font-bold block mb-2">Vorname *</label>
-                        <InputText id="first_name" v-model="member.first_name" />
+                        <InputText id="first_name" v-model="member.first_name" :invalid="!!fieldError('first_name')" />
+                        <small v-if="fieldError('first_name')" class="text-red-600 block mt-1">{{ fieldError('first_name') }}</small>
                     </div>
                     <div class="field">
                         <label for="last_name" class="font-bold block mb-2">Nachname *</label>
-                        <InputText id="last_name" v-model="member.last_name" />
+                        <InputText id="last_name" v-model="member.last_name" :invalid="!!fieldError('last_name')" />
+                        <small v-if="fieldError('last_name')" class="text-red-600 block mt-1">{{ fieldError('last_name') }}</small>
                     </div>
 
                     <div class="field">
-                        <label for="birth_date" class="font-bold block mb-2">Geburtsdatum *</label>
-                        <InputText id="birth_date" v-model="member.birth_date" type="date" />
+                        <label for="birth_date" class="font-bold block mb-2">Geburtsdatum{{ isEdit ? '' : ' *' }}</label>
+                        <InputText id="birth_date" v-model="member.birth_date" type="date" :invalid="!!fieldError('birth_date')" />
+                        <small v-if="fieldError('birth_date')" class="text-red-600 block mt-1">{{ fieldError('birth_date') }}</small>
                     </div>
                     <div class="field">
                         <label for="gender" class="font-bold block mb-2">Geschlecht</label>
-                        <Select id="gender" v-model="member.gender" :options="genderOptions" optionLabel="label" optionValue="value" />
+                        <Select id="gender" v-model="member.gender" :options="genderOptions" optionLabel="label" optionValue="value" :invalid="!!fieldError('gender')" />
+                        <small v-if="fieldError('gender')" class="text-red-600 block mt-1">{{ fieldError('gender') }}</small>
                     </div>
                     <div class="field">
                         <label for="marital_status" class="font-bold block mb-2">Familienstand</label>
-                        <Select id="marital_status" v-model="member.marital_status" :options="maritalStatusOptions" optionLabel="label" optionValue="value" />
+                        <Select id="marital_status" v-model="member.marital_status" :options="maritalStatusOptions" optionLabel="label" optionValue="value"
+                            placeholder="Bitte wählen" showClear :invalid="!!fieldError('marital_status')" />
+                        <small v-if="fieldError('marital_status')" class="text-red-600 block mt-1">{{ fieldError('marital_status') }}</small>
                     </div>
                 </div>
             </Panel>
@@ -464,16 +684,19 @@ const saveMember = async () => {
             <Panel header="Adresse & Kontakt" toggleable class="mb-4">
                 <div class="grid grid-cols-1 md:grid-cols-3 gap-4">
                     <div class="field md:col-span-2">
-                        <label for="street" class="font-bold block mb-2">Straße & Hausnummer *</label>
-                        <InputText id="street" v-model="member.street_house_number" />
+                        <label for="street" class="font-bold block mb-2">Straße & Hausnummer{{ isEdit ? '' : ' *' }}</label>
+                        <InputText id="street" v-model="member.street_house_number" :invalid="!!fieldError('street_house_number')" />
+                        <small v-if="fieldError('street_house_number')" class="text-red-600 block mt-1">{{ fieldError('street_house_number') }}</small>
                     </div>
                      <div class="field">
-                        <label for="postal_code" class="font-bold block mb-2">PLZ *</label>
-                        <InputText id="postal_code" v-model="member.postal_code" />
+                        <label for="postal_code" class="font-bold block mb-2">PLZ{{ isEdit ? '' : ' *' }}</label>
+                        <InputText id="postal_code" v-model="member.postal_code" :invalid="!!fieldError('postal_code')" />
+                        <small v-if="fieldError('postal_code')" class="text-red-600 block mt-1">{{ fieldError('postal_code') }}</small>
                     </div>
                     <div class="field">
-                        <label for="city" class="font-bold block mb-2">Stadt *</label>
-                        <InputText id="city" v-model="member.city" />
+                        <label for="city" class="font-bold block mb-2">Stadt{{ isEdit ? '' : ' *' }}</label>
+                        <InputText id="city" v-model="member.city" :invalid="!!fieldError('city')" />
+                        <small v-if="fieldError('city')" class="text-red-600 block mt-1">{{ fieldError('city') }}</small>
                     </div>
                     <div class="field">
                         <label for="country" class="font-bold block mb-2">Land</label>
@@ -481,16 +704,19 @@ const saveMember = async () => {
                     </div>
                     
                     <div class="field md:col-start-1">
-                        <label for="email" class="font-bold block mb-2">E-Mail *</label>
-                        <InputText id="email" v-model="member.email" type="email" />
+                        <label for="email" class="font-bold block mb-2">E-Mail</label>
+                        <InputText id="email" v-model="member.email" type="email" :invalid="!!fieldError('email')" />
+                        <small v-if="fieldError('email')" class="text-red-600 block mt-1">{{ fieldError('email') }}</small>
                     </div>
                     <div class="field">
                         <label for="phone1" class="font-bold block mb-2">Telefon</label>
-                        <InputText id="phone1" v-model="member.phone1" />
+                        <InputText id="phone1" v-model="member.phone1" :invalid="!!fieldError('phone1')" />
+                        <small v-if="fieldError('phone1')" class="text-red-600 block mt-1">{{ fieldError('phone1') }}</small>
                     </div>
                     <div class="field">
                         <label for="phone2" class="font-bold block mb-2">Mobil</label>
-                        <InputText id="phone2" v-model="member.phone2" />
+                        <InputText id="phone2" v-model="member.phone2" :invalid="!!fieldError('phone2')" />
+                        <small v-if="fieldError('phone2')" class="text-red-600 block mt-1">{{ fieldError('phone2') }}</small>
                     </div>
                     <div class="field md:col-span-3">
                         <label for="letter_salutation" class="font-bold block mb-2">Briefanrede</label>
@@ -503,36 +729,91 @@ const saveMember = async () => {
             <Panel header="Mitgliedschaftsdaten" toggleable class="mb-4">
                 <div class="grid grid-cols-1 md:grid-cols-4 gap-4">
                     <div class="field">
-                        <label for="joined_at" class="font-bold block mb-2">Eintrittsdatum *</label>
-                        <InputText id="joined_at" v-model="member.joined_at" type="date" />
+                        <label for="joined_at" class="font-bold block mb-2">Eintrittsdatum{{ isEdit ? '' : ' *' }}</label>
+                        <InputText id="joined_at" v-model="member.joined_at" type="date" :invalid="!!fieldError('joined_at')" />
+                        <small v-if="fieldError('joined_at')" class="text-red-600 block mt-1">{{ fieldError('joined_at') }}</small>
                     </div>
                     <div class="field">
                         <label for="left_at" class="font-bold block mb-2">Austrittsdatum</label>
-                        <InputText id="left_at" v-model="member.left_at" type="date" />
+                        <InputText id="left_at" v-model="member.left_at" type="date" :invalid="!!fieldError('member_until')" />
+                        <small v-if="fieldError('member_until')" class="text-red-600 block mt-1">{{ fieldError('member_until') }}</small>
                     </div>
                 </div>
+                <Message v-if="noFeeCollectionReason" severity="info" class="mt-4" :closable="false">
+                    {{ noFeeCollectionReason }}
+                </Message>
             </Panel>
 
             <!-- Fees -->
             <Panel header="Beitragsinformationen" toggleable class="mb-4">
                  <div class="grid grid-cols-1 md:grid-cols-12 gap-4 mt-2">
                     <div class="field md:col-span-6">
+                        <label for="fee_group_id" class="font-bold block mb-2">Beitragsgruppe</label>
+                        <Select
+                            id="fee_group_id"
+                            v-model="member.fee_group_id"
+                            :options="feeGroupOptions"
+                            optionLabel="label"
+                            optionValue="value"
+                            class="w-full"
+                            :invalid="!!fieldError('fee_group_id')"
+                            @change="onFeeGroupChange"
+                        />
+                        <small v-if="fieldError('fee_group_id')" class="text-red-600 block mt-1">{{ fieldError('fee_group_id') }}</small>
+                        <small v-else-if="hasFeeGroup" class="text-gray-500 block mt-1">Betrag und Beitragsbuchungskonto kommen aus der Beitragsgruppe.</small>
+                    </div>
+                    <div class="field md:col-span-6">
+                        <label for="fee_payer" class="font-bold block mb-2">Beitrag zahlt</label>
+                        <div class="flex gap-2 items-start">
+                            <AutoComplete
+                                inputId="fee_payer"
+                                v-model="payerSelection"
+                                :suggestions="payerSuggestions"
+                                optionLabel="label"
+                                forceSelection
+                                dropdown
+                                :delay="300"
+                                class="w-full"
+                                placeholder="selbst – oder Mitglied suchen …"
+                                :disabled="hasDependants"
+                                :invalid="!!fieldError('fee_payer_member_id')"
+                                @complete="searchPayers"
+                            />
+                            <Button v-if="isPaidByOther && !hasDependants" icon="pi pi-times" severity="secondary" text rounded
+                                aria-label="Zahlt selbst" v-tooltip.top="'Zahlt selbst'" @click="clearPayer" />
+                        </div>
+                        <small v-if="fieldError('fee_payer_member_id')" class="text-red-600 block mt-1">{{ fieldError('fee_payer_member_id') }}</small>
+                        <small v-else-if="hasDependants" class="text-gray-500 block mt-1">
+                            Nicht änderbar, solange dieses Mitglied die Beiträge anderer Mitglieder zahlt.
+                        </small>
+                        <small v-else-if="isPaidByOther" class="text-gray-500 block mt-1">
+                            Der Beitrag wird über
+                            <RouterLink :to="`/members/${member.fee_payer_member_id}/edit`" class="text-primary underline">{{ member.fee_payer_name }}</RouterLink>
+                            eingezogen.
+                        </small>
+                        <small v-else class="text-gray-500 block mt-1">Leer lassen = zahlt selbst</small>
+                    </div>
+
+                    <div v-if="hasDependants" class="md:col-span-12">
+                        <Message severity="secondary" :closable="false">
+                            Zahlt auch für:
+                            <template v-for="(d, index) in dependants" :key="d.id">
+                                <RouterLink :to="`/members/${d.id}/edit`" class="text-primary underline">{{ memberLabel(d) }}</RouterLink><span v-if="index < dependants.length - 1">, </span>
+                            </template>
+                        </Message>
+                    </div>
+
+                    <div class="field md:col-span-2">
+                        <label for="fee_amount" class="font-bold block mb-2">Betrag</label>
+                        <InputNumber v-if="hasFeeGroup" id="fee_amount" :modelValue="feeGroupAmount" mode="currency" currency="EUR" locale="de-DE" disabled />
+                        <InputNumber v-else id="fee_amount" v-model="member.fee_amount" mode="currency" currency="EUR" locale="de-DE" :invalid="!!fieldError('fee_amount')" />
+                        <small v-if="fieldError('fee_amount')" class="text-red-600 block mt-1">{{ fieldError('fee_amount') }}</small>
+                    </div>
+                    <div class="field md:col-span-4">
                         <label for="fee_label" class="font-bold block mb-2">Beitragsbezeichnung</label>
                         <InputText id="fee_label" v-model="member.fee_label" placeholder="z.B. Standard" />
                     </div>
-                    <div class="field md:col-span-4">
-                        <label for="assigned_club_bank_id" class="font-bold block mb-2">Vereinskonto für Lastschrift</label>
-                        <Select 
-                            id="assigned_club_bank_id" 
-                            v-model="member.assigned_club_bank_id" 
-                            :options="bankAccountOptions" 
-                            optionLabel="label" 
-                            optionValue="value" 
-                            placeholder="Wählen" 
-                            class="w-full"
-                        />
-                    </div>
-                     <div class="field md:col-span-4">
+                    <div class="field md:col-span-3">
                         <label for="fee_assignment" class="font-bold block mb-2">Beitragsbuchungskonto</label>
                         <Select 
                             id="fee_assignment" 
@@ -542,39 +823,64 @@ const saveMember = async () => {
                             optionValue="value" 
                             placeholder="Wählen" 
                             class="w-full"
+                            :disabled="hasFeeGroup"
+                            :invalid="!!fieldError('fee_assignment')"
                         />
+                        <small v-if="fieldError('fee_assignment')" class="text-red-600 block mt-1">{{ fieldError('fee_assignment') }}</small>
                     </div>
-                    
-                     <div class="field md:col-span-2">
-                        <label for="fee_amount" class="font-bold block mb-2">Betrag</label>
-                        <InputNumber id="fee_amount" v-model="member.fee_amount" mode="currency" currency="EUR" locale="de-DE" />
+                    <div class="field md:col-span-3">
+                        <label for="assigned_club_bank_id" class="font-bold block mb-2">Vereinskonto für Lastschrift</label>
+                        <Select 
+                            id="assigned_club_bank_id" 
+                            v-model="member.assigned_club_bank_id" 
+                            :options="bankAccountOptions" 
+                            optionLabel="label" 
+                            optionValue="value" 
+                            placeholder="Wählen" 
+                            class="w-full"
+                            showClear
+                            :invalid="!!fieldError('assigned_club_bank_id')"
+                        />
+                        <small v-if="fieldError('assigned_club_bank_id')" class="text-red-600 block mt-1">{{ fieldError('assigned_club_bank_id') }}</small>
                     </div>
-                    <!-- Zeitraum field removed as requested -->
+
                     <div class="field md:col-span-4">
-                        <label for="fee_maturity" class="font-bold block mb-2">Fälligkeit</label>
-                        <InputText id="fee_maturity" v-model="member.fee_maturity" type="date"/>
+                        <label for="fee_maturity" class="font-bold block mb-2">Abweichende Fälligkeit</label>
+                        <InputText id="fee_maturity" v-model="member.fee_maturity" type="date" :invalid="!!fieldError('fee_maturity')" />
+                        <small v-if="fieldError('fee_maturity')" class="text-red-600 block mt-1">{{ fieldError('fee_maturity') }}</small>
+                        <small v-else class="text-gray-500 block mt-1">Leer lassen = zentrale Fälligkeit des Vereins</small>
                     </div>
                     <div class="field md:col-span-4">
                         <label for="fee_starts_at" class="font-bold block mb-2">Gültig ab</label>
-                        <InputText id="fee_starts_at" v-model="member.fee_starts_at" type="date"/>
+                        <InputText id="fee_starts_at" v-model="member.fee_starts_at" type="date" :invalid="!!fieldError('fee_starts_at')" />
+                        <small v-if="fieldError('fee_starts_at')" class="text-red-600 block mt-1">{{ fieldError('fee_starts_at') }}</small>
                     </div>
                  </div>
             </Panel>
             
             <!-- Payment -->
             <Panel header="Zahlungsinformationen" toggleable class="mb-4">
-                <div class="grid grid-cols-1 md:grid-cols-3 gap-4">
+                <Message v-if="isPaidByOther" severity="info" :closable="false">
+                    Zahlungsart, Bankverbindung und SEPA-Mandat werden vom Beitragszahler
+                    <RouterLink :to="`/members/${member.fee_payer_member_id}/edit`" class="underline font-bold">{{ member.fee_payer_name }}</RouterLink>
+                    übernommen.
+                </Message>
+                <div v-else class="grid grid-cols-1 md:grid-cols-3 gap-4">
                     <div class="field">
                         <label for="payment_method" class="font-bold block mb-2">Zahlungsart</label>
-                        <Select id="payment_method" v-model="member.payment_method" :options="paymentMethodOptions" optionLabel="label" optionValue="value" />
+                        <Select id="payment_method" v-model="member.payment_method" :options="paymentMethodOptions" optionLabel="label" optionValue="value"
+                            placeholder="Bitte wählen" :invalid="!!fieldError('payment_method')" />
+                        <small v-if="fieldError('payment_method')" class="text-red-600 block mt-1">{{ fieldError('payment_method') }}</small>
                     </div>
                     <div class="field">
                         <label for="account_holder" class="font-bold block mb-2">Kontoinhaber</label>
-                        <InputText id="account_holder" v-model="member.account_holder" />
+                        <InputText id="account_holder" v-model="member.account_holder" :invalid="!!fieldError('account_holder')" />
+                        <small v-if="fieldError('account_holder')" class="text-red-600 block mt-1">{{ fieldError('account_holder') }}</small>
                     </div>
                     <div class="field">
                         <label for="iban" class="font-bold block mb-2">IBAN</label>
-                        <InputText id="iban" v-model="member.iban" />
+                        <InputText id="iban" v-model="member.iban" :invalid="!!fieldError('iban')" />
+                        <small v-if="fieldError('iban')" class="text-red-600 block mt-1">{{ fieldError('iban') }}</small>
                     </div>
                     
                     <div class="field flex items-center gap-2 mt-8">
@@ -583,7 +889,8 @@ const saveMember = async () => {
                     </div>
                     <div class="field">
                         <label for="mandate_reference" class="font-bold block mb-2">Mandatsreferenz</label>
-                        <InputText id="mandate_reference" v-model="member.mandate_reference" />
+                        <InputText id="mandate_reference" v-model="member.mandate_reference" :invalid="!!fieldError('mandate_reference')" />
+                        <small v-if="fieldError('mandate_reference')" class="text-red-600 block mt-1">{{ fieldError('mandate_reference') }}</small>
                     </div>
                     <div class="field">
                         <label for="mandate_type" class="font-bold block mb-2">Mandatstyp</label>
@@ -595,7 +902,8 @@ const saveMember = async () => {
                     </div>
                     <div class="field">
                         <label for="mandate_granted_at" class="font-bold block mb-2">Mandatsdatum</label>
-                        <InputText id="mandate_granted_at" v-model="member.mandate_granted_at" type="date" />
+                        <InputText id="mandate_granted_at" v-model="member.mandate_granted_at" type="date" :invalid="!!fieldError('mandate_granted_at')" />
+                        <small v-if="fieldError('mandate_granted_at')" class="text-red-600 block mt-1">{{ fieldError('mandate_granted_at') }}</small>
                     </div>
                     <div class="field">
                         <label for="mandate_valid_until" class="font-bold block mb-2">Gültig bis</label>
@@ -607,7 +915,8 @@ const saveMember = async () => {
              <!-- Notes -->
             <Panel header="Notizen" toggleable class="mb-4">
                  <div class="field">
-                    <Textarea v-model="member.notes" rows="5" class="w-full" />
+                    <Textarea v-model="member.notes" rows="5" class="w-full" :invalid="!!fieldError('note')" />
+                    <small v-if="fieldError('note')" class="text-red-600 block mt-1">{{ fieldError('note') }}</small>
                 </div>
             </Panel>
         </Fluid>

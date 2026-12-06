@@ -7,7 +7,6 @@ import FileUpload from 'primevue/fileupload';
 import Button from 'primevue/button';
 import Card from 'primevue/card';
 import Message from 'primevue/message';
-import Toast from 'primevue/toast';
 import DataTable from 'primevue/datatable';
 import Column from 'primevue/column';
 import Dialog from 'primevue/dialog';
@@ -150,7 +149,6 @@ onMounted(() => {
 
 <template>
     <div class="card">
-        <Toast />
         <h1 class="text-2xl font-bold mb-4">Bankbuchungen importieren</h1>
         
         <Card class="mb-4">

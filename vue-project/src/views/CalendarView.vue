@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { ref, computed, onMounted, watch } from 'vue';
-import { api } from '@/services/api';
+import { api, getErrorMessage } from '@/services/api';
 import type { CalendarEvent } from '@/types';
 import Button from 'primevue/button';
 import Dialog from 'primevue/dialog';
@@ -55,7 +55,7 @@ const exportPdf = async (scope: 'month' | 'year') => {
         window.URL.revokeObjectURL(url);
     } catch (e) {
         console.error("Export failed", e);
-        alert('Export fehlgeschlagen');
+        alert('Export fehlgeschlagen: ' + getErrorMessage(e));
     }
 };
 
@@ -223,7 +223,7 @@ const saveEvent = async () => {
         showDialog.value = false;
     } catch (e) {
         console.error("Save failed", e);
-        alert('Fehler beim Speichern');
+        alert('Fehler beim Speichern: ' + getErrorMessage(e));
     }
 };
 
@@ -234,7 +234,7 @@ const deleteEvent = async (id: string) => {
         await loadEvents();
         showDialog.value = false; // in case we delete from edit dialog
     } catch (e) {
-        alert('Fehler beim Löschen');
+        alert('Fehler beim Löschen: ' + getErrorMessage(e));
     }
 };
 

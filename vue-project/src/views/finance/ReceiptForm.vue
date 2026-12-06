@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { ref, onMounted, computed, watch } from 'vue';
 import { useRoute, useRouter } from 'vue-router';
-import { api } from '@/services/api';
+import { api, getErrorMessage } from '@/services/api';
 import type { Receipt, InvoiceItem, Club } from '@/types';
 import Button from 'primevue/button';
 import InputText from 'primevue/inputtext';
@@ -206,7 +206,7 @@ const save = async () => {
         router.push('/finance/receipts');
     } catch (error) {
         console.error('Failed to save receipt', error);
-        alert('Fehler beim Speichern');
+        alert('Fehler beim Speichern: ' + getErrorMessage(error));
     } finally {
         saving.value = false;
     }

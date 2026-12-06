@@ -56,6 +56,8 @@ const formatLockoutTime = (seconds: number): string => {
 };
 
 // Create Association Mode
+// The "Create new Association" link is hidden by default; set VITE_ENABLE_CREATE_ASSOCIATION=true to show it again.
+const createAssociationEnabled = import.meta.env.VITE_ENABLE_CREATE_ASSOCIATION === 'true';
 const isCreateAllMode = ref(false);
 const associationName = ref('');
 const associationType = ref('hobby_club');
@@ -121,7 +123,7 @@ const handleCreateAssociation = async () => {
         try {
             await authStore.register({ email: registerEmail.value.trim().toLowerCase(), password: registerPassword.value });
         } catch (regError: any) {
-            if (regError.message && regError.message.includes('409')) {
+            if (regError instanceof ApiError && regError.status === 409) {
                 // User already registered, try to login with provided credentials
                 await authStore.login({ email: registerEmail.value.trim().toLowerCase(), password: registerPassword.value });
             } else {
@@ -199,7 +201,7 @@ const handleCreateAssociation = async () => {
 
                         <Button type="submit" label="Sign In" icon="pi pi-sign-in" :loading="loading" :disabled="lockoutSeconds > 0" class="w-full" />
                         
-                        <div class="text-center mt-4">
+                        <div v-if="createAssociationEnabled" class="text-center mt-4">
                             <span class="text-surface-600 dark:text-surface-300">New here? </span>
                             <a href="#" @click.prevent="toggleCreateMode" class="text-primary-600 hover:text-primary-700 font-medium">Create new Association</a>
                         </div>
